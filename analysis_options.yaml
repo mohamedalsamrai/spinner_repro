@@ -1,0 +1,9 @@
+# Kept dependency-free on purpose, so `flutter create .` doesn't add a
+# flutter_lints include that this repro doesn't depend on.
+analyzer:
+  exclude:
+    - build/**
+    - android/**
+    - macos/**
+  language:
+    strict-casts: true
