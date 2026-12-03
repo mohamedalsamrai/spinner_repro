@@ -9,6 +9,10 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  # Test-only native helpers (iOS and macOS): the engine redraw mode and
+  # per-thread CPU time.
+  repro_native:
+    path: packages/repro_native
 
 dev_dependencies:
   flutter_test:

@@ -1,0 +1,25 @@
+name: repro_native
+description: >-
+  Test-only native helpers for spinner_repro on iOS and macOS. Drives an
+  external texture so the engine redraws the last frame without running Dart,
+  and reports the CPU time of every thread.
+publish_to: none
+version: 0.0.1
+
+environment:
+  sdk: ^3.5.0
+  flutter: ">=3.47.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      ios:
+        pluginClass: ReproNativePlugin
+        sharedDarwinSource: true
+      macos:
+        pluginClass: ReproNativePlugin
+        sharedDarwinSource: true

@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Runs the flutter/flutter#17793 repro end to end on a Mac.
 #
-#   bash run_all.sh                # macOS, then the Android phone, 3 runs each
-#   bash run_all.sh android        # only the Android phone
+#   bash run_all.sh                # macOS, then the iPhone, then the Android
+#                                  # phone (each if connected), 3 runs each
+#   bash run_all.sh ios            # only the iPhone
 #   RUNS=5 bash run_all.sh macos   # only macOS, 5 runs
 #
 # It adds the platform folders, runs the widget test, then measures in profile
 # mode RUNS times per target (AUTORUN, so no taps are needed) and writes the
 # median of the runs to logs/report_<target>.md. Per-run tables and full logs
-# stay in logs/. Keep the app window visible and the phone unlocked and
+# stay in logs/. Keep the app window visible and the phones unlocked and
 # untouched until it finishes.
 
 set -u
@@ -18,7 +19,7 @@ mkdir -p logs
 RUNS=${RUNS:-3}
 TARGETS=("$@")
 if [ ${#TARGETS[@]} -eq 0 ]; then
-  TARGETS=(macos android)
+  TARGETS=(macos ios android)
 fi
 
 step() { printf '\n== %s\n' "$*"; }
@@ -53,59 +54,75 @@ measure_once() {
 }
 
 # Writes the median of the per-run tables (arguments 2 and on) to $1, plus the
-# average build time of every run so the spread is visible.
+# average build time and process CPU of every run so the spread is visible.
 write_median() {
   /usr/bin/python3 - "$@" <<'PY'
 import statistics
 import sys
 
 out, paths = sys.argv[1], sys.argv[2:]
-columns = ['Frames/s', 'UI thread busy', 'Raster thread busy',
-           'Avg build (ms)', 'Avg raster (ms)']
 
 
 def parse(path):
-    rows = {}
+    """Returns the lines above the table, its column names, its rows and the
+    notes and warnings under it."""
+    header, columns, rows, notes = [], [], {}, []
     with open(path) as f:
         for line in f:
             line = line.strip()
-            if not line.startswith('| ') or line.startswith(('| Mode', '| ---')):
+            if line.startswith('| Mode'):
+                columns = [c.strip() for c in line.strip('|').split('|')][1:]
+            elif line.startswith('| ---'):
                 continue
-            cells = [c.strip() for c in line.strip('|').split('|')]
-            rows[cells[0]] = [
-                None if c in ('', '–', '-') else float(c.rstrip('%'))
-                for c in cells[1:6]
-            ]
-    return rows
+            elif line.startswith('| '):
+                cells = [c.strip() for c in line.strip('|').split('|')]
+                rows[cells[0]] = cells[1:]
+            elif line and not columns:
+                header.append(line)
+            elif line:
+                notes.append(line)
+    return header, columns, rows, notes
 
 
-def fmt(value, column):
-    if value is None:
+def number(cell):
+    try:
+        return float(cell.rstrip('%'))
+    except ValueError:
+        return None  # '–' or anything else that isn't a number
+
+
+def value(rows, mode, index):
+    cells = rows.get(mode, [])
+    return number(cells[index]) if index < len(cells) else None
+
+
+def fmt(number_or_none, column):
+    if number_or_none is None:
         return '–'
-    if column == 0:
-        return f'{value:.1f}'
-    if column in (1, 2):
-        return f'{value:.1f}%'
-    return f'{value:.2f}'
+    if column.endswith('(ms)'):
+        return f'{number_or_none:.2f}'
+    if column == 'Frames/s':
+        return f'{number_or_none:.1f}'
+    return f'{number_or_none:.1f}%'
 
 
-with open(paths[0]) as f:
-    platform = next((line.strip() for line in f if line.strip()), '')
 runs = [parse(p) for p in paths]
-modes = list(runs[0])
+header, columns, first_rows, _ = runs[0]
+modes = list(first_rows)
 
 
-def median(mode, column):
-    values = [r.get(mode, [None] * 5)[column] for r in runs]
+def median(mode, index):
+    values = [value(rows, mode, index) for _, _, rows, _ in runs]
     present = [v for v in values if v is not None]
-    # When most runs had no frames for this mode, an average is meaningless.
+    # When most runs had no value here (no frames, no CPU data), a median
+    # means nothing.
     if len(present) * 2 <= len(values):
         return None
     return statistics.median(present)
 
 
-lines = [
-    platform,
+lines = [line for line in header if not line.startswith('FrameTiming over')]
+lines += [
     f'Median of {len(runs)} runs. Each run: FrameTiming over 10 s per mode, '
     'after a 2 s warm-up.',
     '',
@@ -114,18 +131,28 @@ lines = [
 ]
 for mode in modes:
     lines.append(f'| {mode} | '
-                 + ' | '.join(fmt(median(mode, c), c) for c in range(5)) + ' |')
-lines += [
-    '',
-    'Avg build (ms) in each run:',
-    '',
-    '| Mode | ' + ' | '.join(f'Run {i + 1}' for i in range(len(runs))) + ' |',
-    '| --- |' + ' ---: |' * len(runs),
-]
-for mode in modes:
-    lines.append(f'| {mode} | '
-                 + ' | '.join(fmt(r.get(mode, [None] * 5)[3], 3) for r in runs)
+                 + ' | '.join(fmt(median(mode, i), c) for i, c in enumerate(columns))
                  + ' |')
+for column in ('Avg build (ms)', 'Process CPU'):
+    if column not in columns:
+        continue
+    index = columns.index(column)
+    lines += [
+        '',
+        f'{column} in each run:',
+        '',
+        '| Mode | ' + ' | '.join(f'Run {i + 1}' for i in range(len(runs))) + ' |',
+        '| --- |' + ' ---: |' * len(runs),
+    ]
+    for mode in modes:
+        lines.append(f'| {mode} | '
+                     + ' | '.join(fmt(value(rows, mode, index), column)
+                                  for _, _, rows, _ in runs)
+                     + ' |')
+run_notes = [f'Run {i + 1}: {note}' for i, (_, _, _, notes) in enumerate(runs)
+             for note in notes]
+if run_notes:
+    lines += ['', 'Notes and warnings from the runs:', ''] + run_notes
 with open(out, 'w') as f:
     f.write('\n'.join(lines) + '\n')
 PY
@@ -137,6 +164,11 @@ measure_target() {
   local reports=()
   local i out
   step "Measuring on $target, $RUNS runs. The first build can take a few minutes."
+  if [ "$target" = macos ]; then
+    echo "The app window comes to the front before each mode. Leave it visible"
+    echo "(macOS stops drawing covered windows), and don't run this from a"
+    echo "full-screen terminal, since the window opens in another space."
+  fi
   for ((i = 1; i <= RUNS; i++)); do
     out="logs/report_${target}_run$i.md"
     echo "Run $i of $RUNS..."
@@ -165,6 +197,33 @@ for d in devices:
         print(d["id"])
         break
 '
+}
+
+# Prints the id of the first physical iOS device, if any.
+find_ios() {
+  flutter devices --machine 2>/dev/null | /usr/bin/python3 -c '
+import json, sys
+try:
+    devices = json.load(sys.stdin)
+except ValueError:
+    devices = []
+for d in devices:
+    if d.get("targetPlatform") == "ios" and not d.get("emulator"):
+        print(d["id"])
+        break
+'
+}
+
+measure_ios() {
+  local id
+  id=$(find_ios)
+  if [ -z "$id" ]; then
+    step "No iPhone found. Connect it, unlock it and trust this Mac, then run: bash run_all.sh ios"
+    return 1
+  fi
+  # Signing is set once in Xcode, see the README. A run that can't sign stops
+  # here with the reason in logs/report_ios_run1.log.
+  measure_target ios "$id"
 }
 
 # Prints the path of adb, if it can be found.
@@ -210,7 +269,10 @@ step "Flutter version"
 flutter --version 2>&1 | tee logs/env.txt
 
 step "Creating platform folders"
-if ! flutter create --platforms=android,macos . > logs/create.txt 2>&1; then
+# Shown on screen, not only logged: Flutter may ask which signing certificate
+# to use for iOS, and the answer is saved for later runs.
+flutter create --platforms=android,ios,macos . 2>&1 | tee logs/create.txt
+if [ "${PIPESTATUS[0]}" -ne 0 ]; then
   echo "flutter create failed, see logs/create.txt"
   exit 1
 fi
@@ -221,8 +283,9 @@ flutter test 2>&1 | tee logs/test.txt
 for target in "${TARGETS[@]}"; do
   case "$target" in
     macos) measure_target macos macos ;;
+    ios) measure_ios ;;
     android) measure_android ;;
-    *) echo "Unknown target: $target (use macos or android)" ;;
+    *) echo "Unknown target: $target (use macos, ios or android)" ;;
   esac
 done
 

@@ -6,7 +6,10 @@
 //   * the same indicator wrapped in a RepaintBoundary,
 //   * a prototype that paints the same arc but never rebuilds per frame:
 //     its painter listens to the AnimationController (CustomPainter.repaint)
-//     and evaluates the tweens inside paint().
+//     and evaluates the tweens inside paint(),
+//   * on iOS and macOS, frames that run no Dart at all: a texture that the
+//     engine redraws on every vsync without calling into the framework. That
+//     is the floor for an engine-driven animation (flutter/flutter#118135).
 //
 // Run on a real device in profile mode:
 //   flutter run --profile
@@ -14,12 +17,17 @@
 // The results are shown on screen and printed to the console as a Markdown
 // table, ready to paste into the issue.
 
+import 'dart:async' show unawaited;
 import 'dart:math' as math;
 import 'dart:ui' show FrameTiming;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
+import 'package:repro_native/repro_native.dart';
+
+import 'thread_cpu.dart';
 
 void main() => runApp(const ReproApp());
 
@@ -29,12 +37,20 @@ enum Mode {
   stock('Stock CircularProgressIndicator'),
   stockBoundary('Stock + RepaintBoundary'),
   repaintOnly('Prototype: repaint-only'),
-  repaintOnlyBoundary('Prototype + RepaintBoundary');
+  repaintOnlyBoundary('Prototype + RepaintBoundary'),
+  engineRedraw('Engine redraw, no Dart (texture)');
 
   const Mode(this.label);
 
   final String label;
 }
+
+/// The engine redraw mode needs the repro_native plugin, which has iOS and
+/// macOS implementations only.
+bool get engineRedrawSupported =>
+    !kIsWeb &&
+    (defaultTargetPlatform == TargetPlatform.iOS ||
+        defaultTargetPlatform == TargetPlatform.macOS);
 
 Widget subjectFor(Mode mode) {
   return switch (mode) {
@@ -43,6 +59,7 @@ Widget subjectFor(Mode mode) {
     Mode.stockBoundary => const RepaintBoundary(child: CircularProgressIndicator()),
     Mode.repaintOnly => const RepaintOnlyProgressIndicator(),
     Mode.repaintOnlyBoundary => const RepaintBoundary(child: RepaintOnlyProgressIndicator()),
+    Mode.engineRedraw => const EngineRedrawSubject(),
   };
 }
 
@@ -69,9 +86,19 @@ class _ReproPageState extends State<ReproPage> {
   static const Duration _warmUp = Duration(seconds: 2);
   static const Duration _window = Duration(seconds: 10);
 
+  // A mode is measured again, up to this many times in all, when its window
+  // was hidden or its frame rate shows it was throttled.
+  static const int _maxAttempts = 3;
+
   // `--dart-define=AUTORUN=true` starts the run without a tap, so it can be
   // driven entirely from a terminal.
   static const bool _autoRun = bool.fromEnvironment('AUTORUN');
+
+  // macOS stops drawing a window that is fully covered, and iOS and Android
+  // stop drawing in the background. Either one makes a window meaningless.
+  late final AppLifecycleListener _lifecycle;
+  AppLifecycleState? _lifecycleState;
+  bool _wasHidden = false;
 
   Mode _mode = Mode.staticRing;
   bool _running = false;
@@ -88,6 +115,8 @@ class _ReproPageState extends State<ReproPage> {
   void initState() {
     super.initState();
     SchedulerBinding.instance.addTimingsCallback(_onTimings);
+    _lifecycleState = SchedulerBinding.instance.lifecycleState;
+    _lifecycle = AppLifecycleListener(onStateChange: _onLifecycleChange);
     if (_autoRun) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _runAll());
     }
@@ -95,8 +124,54 @@ class _ReproPageState extends State<ReproPage> {
 
   @override
   void dispose() {
+    _lifecycle.dispose();
     SchedulerBinding.instance.removeTimingsCallback(_onTimings);
     super.dispose();
+  }
+
+  void _onLifecycleChange(AppLifecycleState state) {
+    _lifecycleState = state;
+    if (!_isVisible(state)) {
+      _wasHidden = true;
+    }
+  }
+
+  // Inactive still draws: on macOS it means visible but not focused. An
+  // unknown state counts as visible so a platform that never reports one
+  // doesn't block the run. The frame rate check still catches throttling.
+  static bool _isVisible(AppLifecycleState? state) {
+    return state == null ||
+        state == AppLifecycleState.resumed ||
+        state == AppLifecycleState.inactive;
+  }
+
+  Future<void> _waitUntilVisible() async {
+    if (!mounted || _isVisible(_lifecycleState)) {
+      return;
+    }
+    debugPrint('Waiting for the app window to be visible…');
+    setState(() {
+      _status = 'Waiting for this window to be visible…';
+    });
+    while (mounted && !_isVisible(_lifecycleState)) {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+  }
+
+  /// Why a window can't be trusted, or null if it can.
+  String? _problemWith(Mode mode, _Result result) {
+    if (_wasHidden) {
+      return 'the window was hidden while it was measured';
+    }
+    if (mode == Mode.staticRing) {
+      return null;
+    }
+    final double refreshRate = View.of(context).display.refreshRate;
+    if (result.framesPerSecond < refreshRate * 0.8) {
+      return 'only ${result.framesPerSecond.toStringAsFixed(1)} frames/s on a '
+          '${refreshRate.toStringAsFixed(0)} Hz display';
+    }
+    return null;
   }
 
   void _onTimings(List<FrameTiming> timings) {
@@ -113,25 +188,57 @@ class _ReproPageState extends State<ReproPage> {
       _report = '';
     });
     final Map<Mode, _Result> results = <Mode, _Result>{};
-    for (final Mode mode in Mode.values) {
-      // The page itself is rebuilt only here, before the warm-up, so that
-      // nothing but the subject produces frames while a window is measured.
-      setState(() {
-        _mode = mode;
-        _status = 'Measuring: ${mode.label}…';
-      });
-      await Future<void>.delayed(_warmUp);
-      if (!mounted) {
-        return;
+    final Iterable<Mode> modes = Mode.values.where(
+      (Mode mode) => mode != Mode.engineRedraw || engineRedrawSupported,
+    );
+    for (final Mode mode in modes) {
+      for (int attempt = 1; attempt <= _maxAttempts; attempt += 1) {
+        await _bringWindowToFront();
+        await _waitUntilVisible();
+        if (!mounted) {
+          return;
+        }
+        _wasHidden = false;
+        // The page itself is rebuilt only here, before the warm-up, so that
+        // nothing but the subject produces frames while a window is measured.
+        setState(() {
+          _mode = mode;
+          _status = attempt == 1
+              ? 'Measuring: ${mode.label}…'
+              : 'Measuring: ${mode.label} (attempt $attempt)…';
+        });
+        await Future<void>.delayed(_warmUp);
+        if (!mounted) {
+          return;
+        }
+        final bool countDraws = mode == Mode.engineRedraw;
+        final List<ThreadSample>? cpuBefore = await sampleThreads();
+        final _RedrawCounts? drawsBefore = countDraws ? await _redrawCounts() : null;
+        final _Accumulator accumulator = _Accumulator();
+        _accumulator = accumulator;
+        await Future<void>.delayed(_window);
+        _accumulator = null;
+        final _RedrawCounts? drawsAfter = countDraws ? await _redrawCounts() : null;
+        final List<ThreadSample>? cpuAfter = await sampleThreads();
+        if (!mounted) {
+          return;
+        }
+        final _Result measured = accumulator.result(
+          attempts: attempt,
+          cpu: cpuBefore == null || cpuAfter == null
+              ? null
+              : ThreadCpu.between(cpuBefore, cpuAfter),
+          redraws: drawsBefore == null || drawsAfter == null
+              ? null
+              : drawsAfter - drawsBefore,
+        );
+        final String? problem = _problemWith(mode, measured);
+        results[mode] = problem == null ? measured : measured.withProblem(problem);
+        if (problem == null) {
+          break;
+        }
+        debugPrint('${mode.label}, attempt $attempt: $problem.');
       }
-      final _Accumulator accumulator = _Accumulator();
-      _accumulator = accumulator;
-      await Future<void>.delayed(_window);
-      _accumulator = null;
-      if (!mounted) {
-        return;
-      }
-      results[mode] = accumulator.result();
     }
     final String report = _buildReport(results);
     // Markers make the table easy to pull out of `flutter run` logs.
@@ -144,6 +251,36 @@ class _ReproPageState extends State<ReproPage> {
     });
   }
 
+  /// macOS only, see [ReproNative.bringWindowToFront].
+  Future<void> _bringWindowToFront() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.macOS) {
+      return;
+    }
+    try {
+      await ReproNative.bringWindowToFront();
+    } on PlatformException catch (error) {
+      debugPrint('Could not bring the window to the front: ${error.message ?? error.code}');
+    } on MissingPluginException {
+      // No native side, for example in a widget test.
+    }
+  }
+
+  Future<_RedrawCounts?> _redrawCounts() async {
+    try {
+      final Map<Object?, Object?> stats = await ReproNative.engineRedrawStats();
+      final Object? draws = stats['draws'];
+      final Object? kicks = stats['watchdogKicks'];
+      if (draws is int && kicks is int) {
+        return _RedrawCounts(draws: draws, watchdogKicks: kicks);
+      }
+    } on PlatformException catch (error) {
+      debugPrint('Could not read the redraw counts: ${error.message ?? error.code}');
+    } on MissingPluginException {
+      // No native side.
+    }
+    return null;
+  }
+
   String _buildReport(Map<Mode, _Result> results) {
     final double refreshRate = View.of(context).display.refreshRate;
     final String buildMode = kProfileMode
@@ -151,6 +288,10 @@ class _ReproPageState extends State<ReproPage> {
         : kReleaseMode
         ? 'release'
         : 'debug';
+    final bool hasCpu = results.values.any((_Result r) => r.cpu != null);
+    final bool separateUiThread = results.values.any(
+      (_Result r) => r.cpu?.uiMicros != null,
+    );
     final StringBuffer out = StringBuffer()
       ..writeln(
         'Platform: ${defaultTargetPlatform.name}, '
@@ -160,23 +301,68 @@ class _ReproPageState extends State<ReproPage> {
       ..writeln(
         'FrameTiming over ${_window.inSeconds} s per mode, '
         'after a ${_warmUp.inSeconds} s warm-up.',
-      )
+      );
+    if (hasCpu) {
+      out.writeln(
+        'CPU columns: CPU time per thread over the same window, as a share '
+        'of one core. ${separateUiThread ? 'Dart runs on its own UI thread.' : 'Dart runs on the platform thread, so Main CPU includes it.'}',
+      );
+    }
+    if (results.containsKey(Mode.engineRedraw)) {
+      out.writeln(
+        'Engine redraw frames skip the build phase, so their build time is 0 '
+        'by design. Compare that row with the CPU columns.',
+      );
+    }
+    out
       ..writeln()
       ..writeln(
         '| Mode | Frames/s | UI thread busy | Raster thread busy '
-        '| Avg build (ms) | Avg raster (ms) |',
+        '| Avg build (ms) | Avg raster (ms) '
+        '| Main CPU | UI CPU | Raster CPU | Process CPU |',
       )
-      ..writeln('| --- | ---: | ---: | ---: | ---: | ---: |');
+      ..writeln('| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
     for (final MapEntry<Mode, _Result> entry in results.entries) {
       final _Result r = entry.value;
+      final ThreadCpu? cpu = r.cpu;
       out.writeln(
         '| ${entry.key.label} '
         '| ${r.framesPerSecond.toStringAsFixed(1)} '
         '| ${r.uiBusyPercent.toStringAsFixed(1)}% '
         '| ${r.rasterBusyPercent.toStringAsFixed(1)}% '
         '| ${r.averageBuildMs} '
-        '| ${r.averageRasterMs} |',
+        '| ${r.averageRasterMs} '
+        '| ${r.cpuShare(cpu?.mainMicros)} '
+        '| ${r.cpuShare(cpu?.uiMicros)} '
+        '| ${r.cpuShare(cpu?.rasterMicros)} '
+        '| ${r.cpuShare(cpu?.processMicros)} |',
       );
+    }
+    // Notes go under the table; run_all.sh carries them into the median.
+    final List<String> notes = <String>[];
+    for (final MapEntry<Mode, _Result> entry in results.entries) {
+      final _Result r = entry.value;
+      final _RedrawCounts? redraws = r.redraws;
+      if (redraws != null) {
+        notes.add(
+          'Note: ${entry.key.label}: the engine drew the texture '
+          '${redraws.draws} times (${(redraws.draws / r.seconds).toStringAsFixed(1)}/s), '
+          'watchdog restarts: ${redraws.watchdogKicks}.',
+        );
+      }
+      final String? problem = r.problem;
+      if (problem != null) {
+        notes.add(
+          'Warning: ${entry.key.label}: $problem, after ${r.attempts} attempts. '
+          'Treat this row as unreliable.',
+        );
+      } else if (r.attempts > 1) {
+        notes.add('Note: ${entry.key.label}: measured again, valid on attempt ${r.attempts}.');
+      }
+    }
+    if (notes.isNotEmpty) {
+      out.writeln();
+      notes.forEach(out.writeln);
     }
     return out.toString();
   }
@@ -227,13 +413,33 @@ class _Accumulator {
     _rasterMicros += timing.rasterDuration.inMicroseconds;
   }
 
-  _Result result() {
+  _Result result({required int attempts, ThreadCpu? cpu, _RedrawCounts? redraws}) {
     _stopwatch.stop();
     return _Result(
       frames: _frames,
       seconds: _stopwatch.elapsedMicroseconds / Duration.microsecondsPerSecond,
       buildMicros: _buildMicros,
       rasterMicros: _rasterMicros,
+      attempts: attempts,
+      cpu: cpu,
+      redraws: redraws,
+    );
+  }
+}
+
+/// How often the engine drew the redraw texture, and how often the native
+/// watchdog had to restart the loop.
+@immutable
+class _RedrawCounts {
+  const _RedrawCounts({required this.draws, required this.watchdogKicks});
+
+  final int draws;
+  final int watchdogKicks;
+
+  _RedrawCounts operator -(_RedrawCounts other) {
+    return _RedrawCounts(
+      draws: draws - other.draws,
+      watchdogKicks: watchdogKicks - other.watchdogKicks,
     );
   }
 }
@@ -244,12 +450,46 @@ class _Result {
     required this.seconds,
     required this.buildMicros,
     required this.rasterMicros,
+    required this.attempts,
+    this.cpu,
+    this.redraws,
+    this.problem,
   });
 
   final int frames;
   final double seconds;
   final int buildMicros;
   final int rasterMicros;
+
+  /// Which attempt this window came from.
+  final int attempts;
+
+  /// Per-thread CPU time over the window, where it could be read.
+  final ThreadCpu? cpu;
+
+  /// Engine redraw mode only: texture draws and watchdog restarts.
+  final _RedrawCounts? redraws;
+
+  /// Why this window can't be trusted, if every attempt failed.
+  final String? problem;
+
+  _Result withProblem(String problem) {
+    return _Result(
+      frames: frames,
+      seconds: seconds,
+      buildMicros: buildMicros,
+      rasterMicros: rasterMicros,
+      attempts: attempts,
+      cpu: cpu,
+      redraws: redraws,
+      problem: problem,
+    );
+  }
+
+  /// CPU time as a share of one core over the window, or a dash if unknown.
+  String cpuShare(int? micros) => micros == null
+      ? '–'
+      : '${(micros / (seconds * 1e6) * 100).toStringAsFixed(1)}%';
 
   double get framesPerSecond => frames / seconds;
 
@@ -284,6 +524,65 @@ class StaticRing extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Stand-in for an animation the engine drives on its own (#118135).
+///
+/// Shows an external texture that the native side marks as changed every time
+/// the engine draws it. The engine serves those frames with
+/// `Animator::DrawLastLayerTrees`: it draws the last layer tree again without
+/// calling into the framework, so no Dart runs per frame. The texture is a
+/// static ring, so this measures what a frame costs when Dart does nothing,
+/// not what a finished feature would cost.
+class EngineRedrawSubject extends StatefulWidget {
+  const EngineRedrawSubject({super.key});
+
+  @override
+  State<EngineRedrawSubject> createState() => _EngineRedrawSubjectState();
+}
+
+class _EngineRedrawSubjectState extends State<EngineRedrawSubject> {
+  int? _textureId;
+
+  @override
+  void initState() {
+    super.initState();
+    _start();
+  }
+
+  Future<void> _start() async {
+    try {
+      final int id = await ReproNative.startEngineRedraw();
+      if (!mounted) {
+        await ReproNative.stopEngineRedraw();
+        return;
+      }
+      setState(() {
+        _textureId = id;
+      });
+    } on PlatformException catch (error) {
+      debugPrint('Engine redraw did not start: ${error.message ?? error.code}');
+    } on MissingPluginException {
+      debugPrint('Engine redraw is not available on this platform.');
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_textureId != null) {
+      unawaited(ReproNative.stopEngineRedraw());
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final int? textureId = _textureId;
+    return SizedBox.square(
+      dimension: 36,
+      child: textureId == null ? null : Texture(textureId: textureId),
     );
   }
 }
