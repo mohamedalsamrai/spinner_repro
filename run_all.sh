@@ -16,6 +16,12 @@ set -u
 cd "$(dirname "$0")" || exit 1
 mkdir -p logs
 
+# Keep the Mac's display and system awake until this script ends. A sleeping
+# display hides the app window, and its windows then measure nothing.
+if command -v caffeinate > /dev/null 2>&1; then
+  caffeinate -d -i -w $$ &
+fi
+
 RUNS=${RUNS:-3}
 TARGETS=("$@")
 if [ ${#TARGETS[@]} -eq 0 ]; then

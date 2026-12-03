@@ -35,6 +35,12 @@ abstract final class ReproNative {
         <Object?, Object?>{};
   }
 
+  /// Keeps the screen on while [on] is true: no auto-lock on iOS, no display
+  /// sleep on macOS. A locked phone or a sleeping display hides the app.
+  static Future<void> keepAwake(bool on) async {
+    await _channel.invokeMethod<void>('keepAwake', on);
+  }
+
   /// macOS: puts the app window in front of other windows without taking
   /// focus, because macOS stops drawing a window that is fully covered. Does
   /// nothing on iOS.

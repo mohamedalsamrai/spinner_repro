@@ -124,6 +124,9 @@ class _ReproPageState extends State<ReproPage> {
 
   @override
   void dispose() {
+    if (_running) {
+      unawaited(_keepAwake(false));
+    }
     _lifecycle.dispose();
     SchedulerBinding.instance.removeTimingsCallback(_onTimings);
     super.dispose();
@@ -166,9 +169,18 @@ class _ReproPageState extends State<ReproPage> {
     if (mode == Mode.staticRing) {
       return null;
     }
+    // The engine doesn't report FrameTiming for frames it redraws on its own
+    // (Rasterizer::DrawLastLayerTrees), so that mode counts texture draws.
+    final _RedrawCounts? redraws = result.redraws;
+    final double? framesPerSecond = mode == Mode.engineRedraw
+        ? (redraws == null ? null : redraws.draws / result.seconds)
+        : result.framesPerSecond;
+    if (framesPerSecond == null) {
+      return null;
+    }
     final double refreshRate = View.of(context).display.refreshRate;
-    if (result.framesPerSecond < refreshRate * 0.8) {
-      return 'only ${result.framesPerSecond.toStringAsFixed(1)} frames/s on a '
+    if (framesPerSecond < refreshRate * 0.8) {
+      return 'only ${framesPerSecond.toStringAsFixed(1)} frames/s on a '
           '${refreshRate.toStringAsFixed(0)} Hz display';
     }
     return null;
@@ -187,6 +199,7 @@ class _ReproPageState extends State<ReproPage> {
       _running = true;
       _report = '';
     });
+    await _keepAwake(true);
     final Map<Mode, _Result> results = <Mode, _Result>{};
     final Iterable<Mode> modes = Mode.values.where(
       (Mode mode) => mode != Mode.engineRedraw || engineRedrawSupported,
@@ -240,6 +253,7 @@ class _ReproPageState extends State<ReproPage> {
         debugPrint('${mode.label}, attempt $attempt: $problem.');
       }
     }
+    await _keepAwake(false);
     final String report = _buildReport(results);
     // Markers make the table easy to pull out of `flutter run` logs.
     debugPrint('BEGIN_REPORT\n$report\nEND_REPORT');
@@ -249,6 +263,22 @@ class _ReproPageState extends State<ReproPage> {
       _status = 'Done. The table is also printed to the console.';
       _report = report;
     });
+  }
+
+  /// iOS and macOS, see [ReproNative.keepAwake].
+  Future<void> _keepAwake(bool on) async {
+    if (kIsWeb ||
+        (defaultTargetPlatform != TargetPlatform.iOS &&
+            defaultTargetPlatform != TargetPlatform.macOS)) {
+      return;
+    }
+    try {
+      await ReproNative.keepAwake(on);
+    } on PlatformException catch (error) {
+      debugPrint('Could not keep the screen awake: ${error.message ?? error.code}');
+    } on MissingPluginException {
+      // No native side, for example in a widget test.
+    }
   }
 
   /// macOS only, see [ReproNative.bringWindowToFront].
@@ -310,8 +340,10 @@ class _ReproPageState extends State<ReproPage> {
     }
     if (results.containsKey(Mode.engineRedraw)) {
       out.writeln(
-        'Engine redraw frames skip the build phase, so their build time is 0 '
-        'by design. Compare that row with the CPU columns.',
+        'Engine redraw frames never reach FrameTiming '
+        "(Rasterizer::DrawLastLayerTrees doesn't report them), so that row's "
+        'FrameTiming columns stay near 0. Its frame rate is the texture draw '
+        'count under the table, and its cost is in the CPU columns.',
       );
     }
     out

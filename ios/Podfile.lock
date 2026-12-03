@@ -1,0 +1,23 @@
+PODS:
+  - Flutter (1.0.0)
+  - repro_native (0.0.1):
+    - Flutter
+    - FlutterMacOS
+
+DEPENDENCIES:
+  - Flutter (from `Flutter`)
+  - repro_native (from `.symlinks/plugins/repro_native/darwin`)
+
+EXTERNAL SOURCES:
+  Flutter:
+    :path: Flutter
+  repro_native:
+    :path: ".symlinks/plugins/repro_native/darwin"
+
+SPEC CHECKSUMS:
+  Flutter: 71a624a5bc0c04062bf19101d501e466baf2fb47
+  repro_native: bb1ac5f64f9ca4e752512687cd61bf14397360a8
+
+PODFILE CHECKSUM: 3ba3a73b1b12adcf321a227a745625fe0888cc82
+
+COCOAPODS: 1.16.2

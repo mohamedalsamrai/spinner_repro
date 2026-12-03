@@ -21,7 +21,9 @@ On macOS the window has to stay visible, because macOS stops drawing a window
 that is fully covered and the app then measures close to nothing. The app puts
 its window in front before each mode and waits while it's hidden. Don't start
 the script from a full-screen terminal, since the window then opens in another
-space.
+space. The script keeps the Mac's display awake (`caffeinate`), and the app
+keeps the iPhone from auto-locking while it measures. On Android, turn on
+"Stay awake" in the developer options.
 
 A mode is measured again (3 attempts in all) if the window was hidden during
 it, or if an animated mode ran below 80% of the display's refresh rate. A row
@@ -109,8 +111,11 @@ on every frame and no `BeginFrame`.
 
 What to keep in mind when reading that row:
 
-- FrameTiming reports build time 0 for these frames by design, so use the CPU
-  columns for the Dart side.
+- The engine doesn't report FrameTiming for these frames at all:
+  `Rasterizer::DrawLastLayerTrees` draws them but never calls
+  `OnFrameRasterized`. So that row's FrameTiming columns stay near 0. Take
+  its frame rate from the texture draw count and its cost from the CPU
+  columns.
 - The texture never changes, so the GPU does a little less than it would for a
   moving arc. The engine still wraps and composites the texture every frame.
 - The plugin adds one call to the platform thread per frame, plus a 4 Hz

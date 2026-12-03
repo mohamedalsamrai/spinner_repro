@@ -18,6 +18,7 @@ import Foundation
 
 #if os(iOS)
   import Flutter
+  import UIKit
 #elseif os(macOS)
   import AppKit
   import FlutterMacOS
@@ -37,6 +38,10 @@ public final class ReproNativePlugin: NSObject, FlutterPlugin {
   // Totals since launch, read before and after a window to check the loop.
   private var drawCount = 0
   private var watchdogKicks = 0
+
+  #if os(macOS)
+    private var awakeActivity: NSObjectProtocol?
+  #endif
 
   init(textureRegistry: FlutterTextureRegistry) {
     self.textureRegistry = textureRegistry
@@ -66,7 +71,7 @@ public final class ReproNativePlugin: NSObject, FlutterPlugin {
         result(
           FlutterError(
             code: "no_texture",
-            message: "Could not create the pixel buffer or register the texture.",
+            message: "Could not create the pixel buffer for the texture.",
             details: nil))
       }
     case "stopEngineRedraw":
@@ -76,6 +81,9 @@ public final class ReproNativePlugin: NSObject, FlutterPlugin {
       result(["draws": drawCount, "watchdogKicks": watchdogKicks])
     case "bringWindowToFront":
       bringWindowToFront()
+      result(nil)
+    case "keepAwake":
+      keepAwake((call.arguments as? Bool) ?? false)
       result(nil)
     case "threadTimes":
       // Method calls arrive on the platform thread, so this is its port.
@@ -95,10 +103,10 @@ public final class ReproNativePlugin: NSObject, FlutterPlugin {
         // Called on the raster thread. Textures are driven from the platform thread.
         DispatchQueue.main.async { self?.textureWasDrawn() }
       }
-      let id = textureRegistry.register(newTexture)
-      guard id != 0 else { return nil }
+      // No failure value to check here: iOS numbers textures from 0, so the
+      // first texture there is id 0. macOS uses the texture's address.
       texture = newTexture
-      textureId = id
+      textureId = textureRegistry.register(newTexture)
     }
     running = true
     lastDraw = ProcessInfo.processInfo.systemUptime
@@ -139,6 +147,23 @@ public final class ReproNativePlugin: NSObject, FlutterPlugin {
         plugin.textureRegistry.textureFrameAvailable(plugin.textureId)
       }
     }
+  }
+
+  /// Keeps the screen on while measuring. A locked iPhone or a sleeping Mac
+  /// display hides the app, and its windows then measure nothing.
+  private func keepAwake(_ on: Bool) {
+    #if os(iOS)
+      UIApplication.shared.isIdleTimerDisabled = on
+    #else
+      if on, awakeActivity == nil {
+        awakeActivity = ProcessInfo.processInfo.beginActivity(
+          options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled],
+          reason: "spinner_repro is measuring")
+      } else if !on, let activity = awakeActivity {
+        ProcessInfo.processInfo.endActivity(activity)
+        awakeActivity = nil
+      }
+    #endif
   }
 
   /// macOS stops drawing a window that is fully covered, so a run started
